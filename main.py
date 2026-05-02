@@ -1,22 +1,41 @@
 """
-校园微气候自适应调节系统 - 主程序入口
-基于多智能体协商机制的校园环境智能调节系统
+校园微气候自适应调节系统 - 增强版主程序
+集成：全局异常处理、数据库持久化、日志系统、告警系统、用户认证、缓存优化、智能体学习
 """
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import signal
+import threading
 from datetime import datetime
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from collections import deque
+from functools import wraps
 
-from config.settings import WEB_CONFIG
+from utils.exception_handler import (
+    GlobalExceptionHandler,
+    ErrorSeverity,
+    ErrorCategory,
+    safe_execute
+)
+from utils.logger import SystemLogger, LogLevel, system_logger
+from utils.cache import (
+    zone_status_cache,
+    system_status_cache,
+    chart_data_cache
+)
+from utils.database import db_manager
+from utils.config_manager import config_manager
+from utils.alert_manager import alert_manager, AlertSeverity
+from utils.auth_manager import auth_manager, UserRole, Session
+from utils.agent_learning import adaptive_learner, PredictionType
 
 from core.system_coordinator import SystemCoordinator
 
 try:
     import dash
-    from dash import dcc, html, Input, Output, State, callback
+    from dash import dcc, html, Input, Output, State, callback, ctx, no_update
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
     DASH_AVAILABLE = True
@@ -26,9 +45,25 @@ except ImportError:
 
 
 MAX_HISTORY_POINTS = 100
+CURRENT_SESSION: Optional[str] = None
 
 
-class CampusClimateSystem:
+def handle_exception(exc: Exception, context: str = ""):
+    exception_handler = GlobalExceptionHandler()
+    exception_handler.handle_exception(
+        exc,
+        severity=ErrorSeverity.ERROR,
+        category=ErrorCategory.UNKNOWN,
+        context=context
+    )
+    system_logger.log_system_event(
+        event="EXCEPTION",
+        details=f"{context}: {str(exc)}",
+        level=LogLevel.ERROR
+    )
+
+
+class EnhancedCampusClimateSystem:
     def __init__(self):
         self.coordinator = SystemCoordinator()
         
@@ -39,22 +74,60 @@ class CampusClimateSystem:
         self.comfort_history: deque = deque(maxlen=MAX_HISTORY_POINTS)
         self.timestamps: deque = deque(maxlen=MAX_HISTORY_POINTS)
         
+        self._running = False
+        self._lock = threading.Lock()
+        
         self._initialize_history()
+        self._setup_alert_callbacks()
     
     def _initialize_history(self):
-        from config.settings import CAMPUS_ZONES
-        for zone_id in CAMPUS_ZONES.keys():
+        campus_zones = config_manager.campus_zones
+        for zone_id in campus_zones.keys():
             self.temperature_history[zone_id] = deque(maxlen=MAX_HISTORY_POINTS)
             self.humidity_history[zone_id] = deque(maxlen=MAX_HISTORY_POINTS)
             self.occupancy_history[zone_id] = deque(maxlen=MAX_HISTORY_POINTS)
     
+    def _setup_alert_callbacks(self):
+        def on_alert(alert):
+            system_logger.log_alert(
+                alert_type=alert.alert_type.value,
+                zone_id=alert.zone_id or "global",
+                message=alert.message,
+                threshold=alert.threshold_value,
+                value=alert.current_value,
+                level=LogLevel.WARNING if alert.severity == AlertSeverity.WARNING else LogLevel.ERROR
+            )
+        
+        alert_manager.add_callback(on_alert)
+    
     def start(self):
-        self.coordinator.start()
-        self.coordinator.add_callback(self._on_data_update)
+        with self._lock:
+            if self._running:
+                return
+            
+            self._running = True
+            self.coordinator.start()
+            self.coordinator.add_callback(self._on_data_update)
+            
+            system_logger.log_system_event(
+                event="SYSTEM_START",
+                details="校园微气候自适应调节系统已启动"
+            )
     
     def stop(self):
-        self.coordinator.stop()
+        with self._lock:
+            if not self._running:
+                return
+            
+            self._running = False
+            self.coordinator.stop()
+            
+            system_logger.log_system_event(
+                event="SYSTEM_STOP",
+                details="校园微气候自适应调节系统已停止"
+            )
     
+    @safe_execute(default_return=None, severity=ErrorSeverity.MEDIUM, category=ErrorCategory.AGENT)
     def _on_data_update(self, data: Dict[str, Any]):
         timestamp = datetime.now().strftime("%H:%M:%S")
         
@@ -64,15 +137,31 @@ class CampusClimateSystem:
             sensor_data = data.get("sensor_data", {})
             
             if zone_id in self.temperature_history:
-                self.temperature_history[zone_id].append(
-                    sensor_data.get("temperature", 24.0)
+                temp = sensor_data.get("temperature", 24.0)
+                humidity = sensor_data.get("humidity", 50.0)
+                occupancy_rate = sensor_data.get("occupancy_rate", 0.3)
+                
+                self.temperature_history[zone_id].append(temp)
+                self.humidity_history[zone_id].append(humidity)
+                self.occupancy_history[zone_id].append(occupancy_rate * 100)
+                
+                adaptive_learner.add_observation(
+                    zone_id=zone_id,
+                    observation_type="temperature",
+                    value=temp
                 )
-                self.humidity_history[zone_id].append(
-                    sensor_data.get("humidity", 50.0)
+                adaptive_learner.add_observation(
+                    zone_id=zone_id,
+                    observation_type="humidity",
+                    value=humidity
                 )
-                self.occupancy_history[zone_id].append(
-                    sensor_data.get("occupancy_rate", 0.3) * 100
+                adaptive_learner.add_observation(
+                    zone_id=zone_id,
+                    observation_type="occupancy",
+                    value=occupancy_rate
                 )
+                
+                self._check_alerts(zone_id, temp, humidity, occupancy_rate)
             
             if zone_id == list(self.temperature_history.keys())[0]:
                 self.timestamps.append(timestamp)
@@ -86,22 +175,92 @@ class CampusClimateSystem:
                 if decisions:
                     avg_comfort /= len(decisions)
                 self.comfort_history.append(avg_comfort * 100)
+            
+            self._save_to_database(zone_id, decision, sensor_data)
+    
+    def _check_alerts(self, zone_id: str, temp: float, humidity: float, occupancy_rate: float):
+        campus_zones = config_manager.campus_zones
+        zone_config = campus_zones.get(zone_id, {})
+        optimal_temp = zone_config.get("optimal_temp", 24.0)
+        
+        alert_manager.check_temperature(zone_id, temp, optimal_temp)
+        alert_manager.check_humidity(zone_id, humidity)
+        alert_manager.check_occupancy(zone_id, occupancy_rate)
+    
+    def _save_to_database(self, zone_id: str, decision: Dict, sensor_data: Dict):
+        try:
+            temp = sensor_data.get("temperature")
+            humidity = sensor_data.get("humidity")
+            
+            if temp is not None:
+                db_manager.insert_sensor_reading(
+                    zone_id=zone_id,
+                    sensor_type="temperature",
+                    value=temp,
+                    unit="°C"
+                )
+            
+            if humidity is not None:
+                db_manager.insert_sensor_reading(
+                    zone_id=zone_id,
+                    sensor_type="humidity",
+                    value=humidity,
+                    unit="%"
+                )
+            
+            db_manager.insert_zone_decision(
+                zone_id=zone_id,
+                target_temperature=decision.get("target_temperature", 24.0),
+                target_humidity=decision.get("target_humidity", 50.0),
+                energy_estimate=decision.get("energy_estimate", 0.5),
+                comfort_estimate=decision.get("comfort_estimate", 0.5),
+                flow_status=decision.get("flow_status", "normal"),
+                reasoning=decision.get("reasoning", ""),
+                negotiation_status=decision.get("negotiation_status", "unknown"),
+                convergence_score=decision.get("convergence_score", 0.0)
+            )
+        except Exception as e:
+            handle_exception(e, "保存数据到数据库失败")
     
     def get_system_status(self) -> Dict[str, Any]:
-        return self.coordinator.get_system_status()
+        cache_key = "system_status"
+        cached = system_status_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        
+        status = self.coordinator.get_system_status()
+        savings = self.coordinator.get_energy_savings_estimate()
+        
+        result = {
+            "status": status.get("status", "unknown"),
+            "running": status.get("running", False),
+            "zones_count": status.get("zones_count", 0),
+            "decisions_count": status.get("decisions_count", 0),
+            "savings_percent": savings.get("savings_percent", 0),
+            "active_alerts": len(alert_manager.get_active_alerts()),
+            "can_continue": GlobalExceptionHandler().can_continue()
+        }
+        
+        system_status_cache.set(cache_key, result, ttl_seconds=1)
+        return result
     
     def get_zone_data(self) -> Dict[str, Any]:
-        from config.settings import CAMPUS_ZONES
-        
+        campus_zones = config_manager.campus_zones
         zone_decisions = self.coordinator.get_all_zone_decisions()
         sensor_data = self.coordinator.sensor_network.get_all_zone_data()
         
         zones_info = {}
-        for zone_id, zone_config in CAMPUS_ZONES.items():
+        for zone_id, zone_config in campus_zones.items():
+            cache_key = f"zone:{zone_id}"
+            cached = zone_status_cache.get(cache_key)
+            if cached is not None:
+                zones_info[zone_id] = cached
+                continue
+            
             decision = zone_decisions.get(zone_id)
             sensor = sensor_data.get(zone_id)
             
-            zones_info[zone_id] = {
+            zone_info = {
                 "name": zone_config["name"],
                 "current_temp": sensor.temperature if sensor else zone_config["optimal_temp"],
                 "target_temp": decision.target_temperature if decision else zone_config["optimal_temp"],
@@ -124,42 +283,75 @@ class CampusClimateSystem:
                     else 0.0
                 )
             }
+            
+            zones_info[zone_id] = zone_info
+            zone_status_cache.set(cache_key, zone_info, ttl_seconds=2)
         
         return zones_info
     
     def simulate_scenario(self, scenario: str):
-        from config.settings import CAMPUS_ZONES
+        campus_zones = config_manager.campus_zones
         
         if scenario == "peak_hour":
-            for zone_id in CAMPUS_ZONES.keys():
-                zone_config = CAMPUS_ZONES[zone_id]
+            for zone_id in campus_zones.keys():
+                zone_config = campus_zones[zone_id]
                 self.coordinator.simulate_zone_state(
                     zone_id=zone_id,
                     occupancy=int(zone_config["max_capacity"] * 0.9),
                     temperature=zone_config["optimal_temp"] + 2.0
                 )
+            system_logger.log_system_event("SCENARIO_PEAK", "模拟高峰时段场景")
         elif scenario == "low_usage":
-            for zone_id in CAMPUS_ZONES.keys():
-                zone_config = CAMPUS_ZONES[zone_id]
+            for zone_id in campus_zones.keys():
+                zone_config = campus_zones[zone_id]
                 self.coordinator.simulate_zone_state(
                     zone_id=zone_id,
                     occupancy=int(zone_config["max_capacity"] * 0.1),
                     temperature=zone_config["optimal_temp"] - 1.0
                 )
+            system_logger.log_system_event("SCENARIO_LOW", "模拟低峰时段场景")
         elif scenario == "normal":
-            for zone_id in CAMPUS_ZONES.keys():
-                zone_config = CAMPUS_ZONES[zone_id]
+            for zone_id in campus_zones.keys():
+                zone_config = campus_zones[zone_id]
                 self.coordinator.simulate_zone_state(
                     zone_id=zone_id,
                     occupancy=int(zone_config["max_capacity"] * 0.5),
                     temperature=zone_config["optimal_temp"]
                 )
+            system_logger.log_system_event("SCENARIO_NORMAL", "模拟正常时段场景")
+        
+        zone_status_cache.clear()
+        system_status_cache.clear()
+    
+    def get_predictions(self, zone_id: str) -> Dict[str, Any]:
+        temp_pred = adaptive_learner.predict(
+            zone_id=zone_id,
+            prediction_type=PredictionType.TEMPERATURE
+        )
+        occupancy_pred = adaptive_learner.predict(
+            zone_id=zone_id,
+            prediction_type=PredictionType.OCCUPANCY
+        )
+        
+        return {
+            "temperature": {
+                "predicted": temp_pred.predicted_value,
+                "confidence": temp_pred.confidence,
+                "horizon_minutes": temp_pred.prediction_horizon_minutes
+            },
+            "occupancy": {
+                "predicted": occupancy_pred.predicted_value,
+                "confidence": occupancy_pred.confidence,
+                "horizon_minutes": occupancy_pred.prediction_horizon_minutes
+            }
+        }
 
 
-def create_dash_app(system: CampusClimateSystem) -> dash.Dash:
+def create_enhanced_dash_app(system: EnhancedCampusClimateSystem) -> dash.Dash:
     app = dash.Dash(
         __name__,
-        title="校园微气候自适应调节系统"
+        title="校园微气候自适应调节系统 - 增强版",
+        suppress_callback_exceptions=True
     )
     
     zone_colors = {
@@ -171,18 +363,61 @@ def create_dash_app(system: CampusClimateSystem) -> dash.Dash:
         "gymnasium": "#8c564b"
     }
     
-    app.layout = html.Div([
+    login_layout = html.Div([
+        html.Div([
+            html.H2("系统登录", style={"textAlign": "center", "marginBottom": "30px"}),
+            html.Div([
+                html.Div([
+                    html.Label("用户名:", style={"fontWeight": "bold"}),
+                    dcc.Input(
+                        id="login-username",
+                        type="text",
+                        placeholder="请输入用户名",
+                        style={"width": "100%", "padding": "10px", "marginTop": "5px", "marginBottom": "15px", "borderRadius": "5px", "border": "1px solid #ddd"}
+                    ),
+                ]),
+                html.Div([
+                    html.Label("密码:", style={"fontWeight": "bold"}),
+                    dcc.Input(
+                        id="login-password",
+                        type="password",
+                        placeholder="请输入密码",
+                        style={"width": "100%", "padding": "10px", "marginTop": "5px", "marginBottom": "15px", "borderRadius": "5px", "border": "1px solid #ddd"}
+                    ),
+                ]),
+                html.Button(
+                    "登录",
+                    id="login-button",
+                    n_clicks=0,
+                    style={"width": "100%", "padding": "12px", "backgroundColor": "#3498db", "color": "white", "border": "none", "borderRadius": "5px", "cursor": "pointer", "fontSize": "16px"}
+                ),
+                html.Div(id="login-error", style={"marginTop": "15px", "color": "#e74c3c", "textAlign": "center"})
+            ], style={"maxWidth": "400px", "margin": "0 auto", "padding": "40px", "backgroundColor": "white", "borderRadius": "10px", "boxShadow": "0 4px 6px rgba(0,0,0,0.1)"})
+        ], style={"padding": "50px", "minHeight": "100vh", "backgroundColor": "#ecf0f1"})
+    ])
+    
+    main_layout = html.Div([
+        dcc.Store(id="session-store", data={"token": None}),
+        
         html.Div([
             html.H1("校园微气候自适应调节系统", 
-                    style={"textAlign": "center", "color": "#2c3e50", "marginBottom": "10px"}),
-            html.P("基于多智能体协商机制的智能环境调节系统", 
-                   style={"textAlign": "center", "color": "#7f8c8d", "marginBottom": "20px"})
+                    style={"textAlign": "center", "color": "#2c3e50", "marginBottom": "10px", "display": "inline-block"}),
+            html.Div([
+                html.Span(id="user-display", style={"marginRight": "15px", "color": "#7f8c8d"}),
+                html.Button("退出登录", id="logout-button", n_clicks=0,
+                           style={"padding": "5px 15px", "backgroundColor": "#95a5a6", "color": "white", "border": "none", "borderRadius": "4px", "cursor": "pointer"})
+            ], style={"float": "right", "marginTop": "15px"})
         ], style={"backgroundColor": "#f8f9fa", "padding": "20px", "borderRadius": "10px", "marginBottom": "20px"}),
         
         html.Div([
             html.H3("系统状态", style={"color": "#2c3e50"}),
             html.Div(id="system-status", style={"display": "flex", "flexWrap": "wrap", "gap": "20px"})
         ], style={"backgroundColor": "#ffffff", "padding": "20px", "borderRadius": "10px", "marginBottom": "20px"}),
+        
+        html.Div([
+            html.H3("活跃告警", style={"color": "#2c3e50", "marginBottom": "15px"}),
+            html.Div(id="alerts-panel", style={"maxHeight": "150px", "overflowY": "auto"})
+        ], style={"backgroundColor": "#fff3cd", "padding": "20px", "borderRadius": "10px", "marginBottom": "20px"}),
         
         html.Div([
             html.H3("校园区域实时状态", style={"color": "#2c3e50", "marginBottom": "15px"}),
@@ -192,6 +427,24 @@ def create_dash_app(system: CampusClimateSystem) -> dash.Dash:
         html.Div([
             html.H3("能耗与舒适度趋势", style={"color": "#2c3e50", "marginBottom": "15px"}),
             dcc.Graph(id="trends-chart", style={"height": "400px"})
+        ], style={"backgroundColor": "#ffffff", "padding": "20px", "borderRadius": "10px", "marginBottom": "20px"}),
+        
+        html.Div([
+            html.H3("预测分析", style={"color": "#2c3e50", "marginBottom": "15px"}),
+            dcc.Dropdown(
+                id="prediction-zone-selector",
+                options=[
+                    {"label": "图书馆", "value": "library"},
+                    {"label": "教学楼A区", "value": "classroom_a"},
+                    {"label": "教学楼B区", "value": "classroom_b"},
+                    {"label": "学生宿舍", "value": "dormitory"},
+                    {"label": "食堂", "value": "cafeteria"},
+                    {"label": "体育馆", "value": "gymnasium"}
+                ],
+                value="library",
+                style={"marginBottom": "15px"}
+            ),
+            html.Div(id="prediction-panel")
         ], style={"backgroundColor": "#ffffff", "padding": "20px", "borderRadius": "10px", "marginBottom": "20px"}),
         
         html.Div([
@@ -227,10 +480,90 @@ def create_dash_app(system: CampusClimateSystem) -> dash.Dash:
         
         dcc.Interval(
             id="interval-component",
-            interval=WEB_CONFIG.get("refresh_interval", 2000),
+            interval=config_manager.web_config.get("refresh_interval", 2000),
             n_intervals=0
         )
     ], style={"maxWidth": "1400px", "margin": "0 auto", "padding": "20px", "backgroundColor": "#ecf0f1"})
+    
+    app.layout = html.Div([
+        dcc.Location(id='url', refresh=False),
+        dcc.Store(id='is-logged-in', data=False),
+        html.Div(id='page-content')
+    ])
+    
+    @app.callback(
+        [Output('is-logged-in', 'data'),
+         Output('page-content', 'children'),
+         Output('session-store', 'data')],
+        [Input('url', 'pathname')],
+        [State('is-logged-in', 'data'),
+         State('session-store', 'data')]
+    )
+    def display_page(pathname, is_logged_in, session_data):
+        global CURRENT_SESSION
+        
+        if session_data and session_data.get("token"):
+            user = auth_manager.validate_session(session_data["token"])
+            if user:
+                CURRENT_SESSION = session_data["token"]
+                return True, main_layout, session_data
+        
+        CURRENT_SESSION = None
+        return False, login_layout, {"token": None}
+    
+    @callback(
+        [Output('login-error', 'children'),
+         Output('is-logged-in', 'data', allow_duplicate=True),
+         Output('session-store', 'data', allow_duplicate=True)],
+        [Input('login-button', 'n_clicks')],
+        [State('login-username', 'value'),
+         State('login-password', 'value')],
+        prevent_initial_call=True
+    )
+    def handle_login(n_clicks, username, password):
+        if not username or not password:
+            return "请输入用户名和密码", no_update, no_update
+        
+        session = auth_manager.authenticate(
+            username=username,
+            password=password
+        )
+        
+        if session:
+            global CURRENT_SESSION
+            CURRENT_SESSION = session.session_token
+            return "", True, {"token": session.session_token}
+        else:
+            user = auth_manager.get_user(username)
+            if user and not user.is_active:
+                return "账户已被锁定，请联系管理员", no_update, no_update
+            return "用户名或密码错误", no_update, no_update
+    
+    @callback(
+        Output('is-logged-in', 'data', allow_duplicate=True),
+        [Input('logout-button', 'n_clicks')],
+        prevent_initial_call=True
+    )
+    def handle_logout(n_clicks):
+        global CURRENT_SESSION
+        if CURRENT_SESSION:
+            auth_manager.logout(CURRENT_SESSION)
+            CURRENT_SESSION = None
+        return False
+    
+    @callback(
+        Output('user-display', 'children'),
+        [Input('interval-component', 'n_intervals')],
+        [State('session-store', 'data')]
+    )
+    def update_user_display(n, session_data):
+        if not session_data or not session_data.get("token"):
+            return ""
+        
+        user = auth_manager.validate_session(session_data["token"])
+        if user:
+            return f"当前用户: {user.username} ({user.role.value})"
+        return ""
     
     @callback(
         Output("system-status", "children"),
@@ -238,14 +571,15 @@ def create_dash_app(system: CampusClimateSystem) -> dash.Dash:
     )
     def update_system_status(n):
         status = system.get_system_status()
-        savings = system.coordinator.get_energy_savings_estimate()
+        
+        status_color = "#27ae60" if status.get("running") else "#e74c3c"
+        alerts_color = "#e74c3c" if status.get("active_alerts", 0) > 0 else "#95a5a6"
         
         return [
             html.Div([
                 html.H4("系统状态", style={"color": "#7f8c8d", "marginBottom": "5px"}),
                 html.P(status.get("status", "unknown").upper(), 
-                       style={"fontSize": "24px", "fontWeight": "bold", 
-                              "color": "#27ae60" if status.get("running") else "#e74c3c"})
+                       style={"fontSize": "24px", "fontWeight": "bold", "color": status_color})
             ], style={"flex": "1", "minWidth": "150px", "padding": "15px", "backgroundColor": "#f8f9fa", "borderRadius": "8px"}),
             
             html.Div([
@@ -256,16 +590,45 @@ def create_dash_app(system: CampusClimateSystem) -> dash.Dash:
             
             html.Div([
                 html.H4("节能估计", style={"color": "#7f8c8d", "marginBottom": "5px"}),
-                html.P(f"{savings.get('savings_percent', 0):.1f}%", 
+                html.P(f"{status.get('savings_percent', 0):.1f}%", 
                        style={"fontSize": "24px", "fontWeight": "bold", "color": "#27ae60"})
             ], style={"flex": "1", "minWidth": "150px", "padding": "15px", "backgroundColor": "#f8f9fa", "borderRadius": "8px"}),
             
             html.Div([
-                html.H4("决策次数", style={"color": "#7f8c8d", "marginBottom": "5px"}),
-                html.P(f"{status.get('decisions_count', 0)}", 
-                       style={"fontSize": "24px", "fontWeight": "bold", "color": "#9b59b6"})
-            ], style={"flex": "1", "minWidth": "150px", "padding": "15px", "backgroundColor": "#f8f9fa", "borderRadius": "8px"})
+                html.H4("活跃告警", style={"color": "#7f8c8d", "marginBottom": "5px"}),
+                html.P(f"{status.get('active_alerts', 0)}", 
+                       style={"fontSize": "24px", "fontWeight": "bold", "color": alerts_color})
+            ], style={"flex": "1", "minWidth": "150px", "padding": "15px", "backgroundColor": "#f8f9fa", "borderRadius": "8px"}),
         ]
+    
+    @callback(
+        Output("alerts-panel", "children"),
+        Input("interval-component", "n_intervals")
+    )
+    def update_alerts(n):
+        alerts = alert_manager.get_active_alerts()
+        
+        if not alerts:
+            return html.P("当前无活跃告警", style={"color": "#856404", "margin": "0"})
+        
+        alert_items = []
+        for alert in alerts[:10]:
+            severity_color = {
+                "info": "#17a2b8",
+                "warning": "#ffc107",
+                "error": "#dc3545",
+                "critical": "#dc3545"
+            }.get(alert.severity.value, "#6c757d")
+            
+            alert_items.append(html.Div([
+                html.Span(f"[{alert.severity.value.upper()}] ", 
+                         style={"color": severity_color, "fontWeight": "bold"}),
+                html.Span(f"{alert.zone_id or '系统'}: {alert.message}"),
+                html.Span(f" ({alert.timestamp.strftime('%H:%M:%S')})", 
+                         style={"color": "#856404", "fontSize": "12px"})
+            ], style={"padding": "8px", "borderBottom": "1px solid #ffeaa7"}))
+        
+        return alert_items
     
     @callback(
         Output("zones-overview", "children"),
@@ -390,6 +753,42 @@ def create_dash_app(system: CampusClimateSystem) -> dash.Dash:
         return fig
     
     @callback(
+        Output("prediction-panel", "children"),
+        [Input("prediction-zone-selector", "value"),
+         Input("interval-component", "n_intervals")]
+    )
+    def update_prediction_panel(zone_id, n):
+        predictions = system.get_predictions(zone_id)
+        zones_data = system.get_zone_data()
+        zone_info = zones_data.get(zone_id, {})
+        
+        return html.Div([
+            html.Div([
+                html.Div([
+                    html.H5("温度预测", style={"color": "#e67e22", "marginBottom": "10px"}),
+                    html.P(f"当前温度: {zone_info.get('current_temp', 0):.1f}°C", style={"margin": "5px 0"}),
+                    html.P(f"预测温度: {predictions['temperature']['predicted']:.1f}°C", 
+                           style={"margin": "5px 0", "fontWeight": "bold"}),
+                    html.P(f"置信度: {predictions['temperature']['confidence']*100:.0f}%", 
+                           style={"margin": "5px 0", "color": "#7f8c8d"}),
+                    html.P(f"预测时间: 未来{predictions['temperature']['horizon_minutes']}分钟", 
+                           style={"margin": "5px 0", "color": "#95a5a6", "fontSize": "12px"})
+                ], style={"flex": "1", "padding": "15px", "backgroundColor": "#fef9e7", "borderRadius": "8px", "marginRight": "10px"}),
+                
+                html.Div([
+                    html.H5("人流预测", style={"color": "#27ae60", "marginBottom": "10px"}),
+                    html.P(f"当前人流率: {zone_info.get('occupancy_rate', 0)*100:.0f}%", style={"margin": "5px 0"}),
+                    html.P(f"预测人流率: {predictions['occupancy']['predicted']*100:.0f}%", 
+                           style={"margin": "5px 0", "fontWeight": "bold"}),
+                    html.P(f"置信度: {predictions['occupancy']['confidence']*100:.0f}%", 
+                           style={"margin": "5px 0", "color": "#7f8c8d"}),
+                    html.P(f"预测时间: 未来{predictions['occupancy']['horizon_minutes']}分钟", 
+                           style={"margin": "5px 0", "color": "#95a5a6", "fontSize": "12px"})
+                ], style={"flex": "1", "padding": "15px", "backgroundColor": "#eafaf1", "borderRadius": "8px"})
+            ], style={"display": "flex"})
+        ])
+    
+    @callback(
         Output("negotiation-details", "children"),
         [Input("zone-selector", "value"),
          Input("interval-component", "n_intervals")]
@@ -402,6 +801,8 @@ def create_dash_app(system: CampusClimateSystem) -> dash.Dash:
             return html.P("暂无数据", style={"color": "#95a5a6"})
         
         decision = system.coordinator.get_zone_decision(zone_id)
+        
+        learning_stats = adaptive_learner.get_statistics(zone_id)
         
         return html.Div([
             html.Div([
@@ -434,6 +835,18 @@ def create_dash_app(system: CampusClimateSystem) -> dash.Dash:
                     ], style={"flex": "1", "padding": "15px", "backgroundColor": "#eafaf1", "borderRadius": "8px"})
                 ], style={"display": "flex", "marginBottom": "20px"})
             ]),
+            
+            html.Div([
+                html.H5("学习状态", style={"color": "#2c3e50", "marginBottom": "10px"}),
+                html.Div([
+                    html.P(f"成功决策: {learning_stats['success_count']} | 失败决策: {learning_stats['failure_count']}", 
+                           style={"margin": "5px 0"}),
+                    html.P(f"成功率: {learning_stats['success_rate']*100:.1f}%", 
+                           style={"margin": "5px 0", "color": "#27ae60" if learning_stats['success_rate'] > 0.7 else "#e74c3c"}),
+                    html.P(f"累计奖励: {learning_stats['total_reward']:.2f}", 
+                           style={"margin": "5px 0", "color": "#7f8c8d"})
+                ], style={"padding": "15px", "backgroundColor": "#f8f9fa", "borderRadius": "8px"})
+            ], style={"marginBottom": "20px"}),
             
             html.Div([
                 html.H5("决策推理", style={"color": "#2c3e50", "marginBottom": "10px"}),
@@ -476,36 +889,78 @@ def create_dash_app(system: CampusClimateSystem) -> dash.Dash:
     return app
 
 
+system: Optional[EnhancedCampusClimateSystem] = None
+
+
+def signal_handler(sig, frame):
+    global system
+    print("\n正在停止系统...")
+    if system:
+        system.stop()
+    print("系统已停止")
+    sys.exit(0)
+
+
 def main():
+    global system
+    
     print("=" * 60)
-    print("校园微气候自适应调节系统")
+    print("校园微气候自适应调节系统 - 增强版")
     print("基于多智能体协商机制的智能环境调节系统")
     print("=" * 60)
     
-    system = CampusClimateSystem()
+    print("\n[初始化] 加载系统组件...")
+    
+    print("  - 全局异常处理器")
+    GlobalExceptionHandler()
+    
+    print("  - 日志系统")
+    system_logger.log_system_event("SYSTEM_INIT", "系统初始化中")
+    
+    print("  - 数据库管理器")
+    
+    print("  - 配置管理器")
+    
+    print("  - 告警系统")
+    
+    print("  - 用户认证系统")
+    
+    print("  - 智能体学习模块")
+    
+    print("\n[信息] 默认账户:")
+    print("  - 管理员: admin / admin123")
+    print("  - 操作员: operator / operator123")
+    print("  - 观察者: viewer / viewer123")
+    
+    system = EnhancedCampusClimateSystem()
     system.start()
     
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+    
     if DASH_AVAILABLE:
-        app = create_dash_app(system)
+        app = create_enhanced_dash_app(system)
         
-        print(f"\nWeb界面将在以下地址运行: http://{WEB_CONFIG['host']}:{WEB_CONFIG['port']}")
-        print("按 Ctrl+C 停止系统\n")
+        web_config = config_manager.web_config
+        print(f"\n[启动] Web界面将在以下地址运行: http://{web_config['host']}:{web_config['port']}")
+        print("[提示] 按 Ctrl+C 停止系统\n")
         
         try:
             app.run_server(
-                host=WEB_CONFIG["host"],
-                port=WEB_CONFIG["port"],
-                debug=WEB_CONFIG.get("debug", False)
+                host=web_config["host"],
+                port=web_config["port"],
+                debug=web_config.get("debug", False),
+                threaded=True
             )
         except KeyboardInterrupt:
             print("\n正在停止系统...")
             system.stop()
             print("系统已停止")
     else:
-        print("\n警告: Dash未安装，无法启动Web界面")
-        print("请安装依赖: pip install dash plotly")
-        print("\n系统核心功能仍在运行...")
-        print("按 Ctrl+C 停止系统\n")
+        print("\n[警告] Dash未安装，无法启动Web界面")
+        print("请安装依赖: pip install dash plotly flask")
+        print("\n[运行] 系统核心功能仍在运行...")
+        print("[提示] 按 Ctrl+C 停止系统\n")
         
         try:
             while True:
