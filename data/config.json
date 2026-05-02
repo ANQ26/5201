@@ -1,0 +1,126 @@
+{
+  "campus_zones": {
+    "library": {
+      "name": "\u56fe\u4e66\u9986",
+      "max_capacity": 500,
+      "optimal_temp": 24.0,
+      "optimal_humidity": 50.0,
+      "base_energy_consumption": 100.0
+    },
+    "classroom_a": {
+      "name": "\u6559\u5b66\u697cA\u533a",
+      "max_capacity": 300,
+      "optimal_temp": 25.0,
+      "optimal_humidity": 45.0,
+      "base_energy_consumption": 80.0
+    },
+    "classroom_b": {
+      "name": "\u6559\u5b66\u697cB\u533a",
+      "max_capacity": 250,
+      "optimal_temp": 25.0,
+      "optimal_humidity": 45.0,
+      "base_energy_consumption": 75.0
+    },
+    "dormitory": {
+      "name": "\u5b66\u751f\u5bbf\u820d",
+      "max_capacity": 1000,
+      "optimal_temp": 26.0,
+      "optimal_humidity": 55.0,
+      "base_energy_consumption": 120.0
+    },
+    "cafeteria": {
+      "name": "\u98df\u5802",
+      "max_capacity": 800,
+      "optimal_temp": 23.0,
+      "optimal_humidity": 50.0,
+      "base_energy_consumption": 150.0
+    },
+    "gymnasium": {
+      "name": "\u4f53\u80b2\u9986",
+      "max_capacity": 600,
+      "optimal_temp": 22.0,
+      "optimal_humidity": 40.0,
+      "base_energy_consumption": 200.0
+    }
+  },
+  "agent_config": {
+    "energy_agent": {
+      "name": "\u8282\u80fdAgent",
+      "priority": 0.3,
+      "target_energy_reduction": 0.15,
+      "max_temp_increase": 3.0,
+      "min_temp_decrease": 1.0
+    },
+    "comfort_agent": {
+      "name": "\u8212\u9002\u5ea6Agent",
+      "priority": 0.4,
+      "temp_tolerance": 2.0,
+      "humidity_tolerance": 10.0,
+      "min_comfort_score": 0.7
+    },
+    "flow_agent": {
+      "name": "\u4eba\u6d41\u8c03\u5ea6Agent",
+      "priority": 0.3,
+      "max_occupancy_rate": 0.85,
+      "flow_adjustment_threshold": 0.6
+    }
+  },
+  "sensor_config": {
+    "update_interval": 5.0,
+    "temp_range": [
+      18.0,
+      35.0
+    ],
+    "humidity_range": [
+      20.0,
+      80.0
+    ],
+    "noise_level": 0.5
+  },
+  "negotiation_config": {
+    "max_rounds": 10,
+    "convergence_threshold": 0.05,
+    "compromise_factor": 0.5,
+    "time_weight": 0.1
+  },
+  "web_config": {
+    "host": "127.0.0.1",
+    "port": 8050,
+    "refresh_interval": 2000,
+    "debug": true
+  },
+  "data_config": {
+    "history_buffer_size": 1000,
+    "data_directory": "C:\\Users\\ANQ\\Desktop\\ll\\5201\\data",
+    "log_directory": "C:\\Users\\ANQ\\Desktop\\ll\\5201\\logs"
+  },
+  "alert_config": {
+    "temperature_high_threshold": 30.0,
+    "temperature_low_threshold": 18.0,
+    "humidity_high_threshold": 70.0,
+    "humidity_low_threshold": 30.0,
+    "occupancy_high_threshold": 0.9,
+    "cooldown_seconds": 60.0
+  },
+  "security_config": {
+    "session_timeout_minutes": 30,
+    "max_login_attempts": 5,
+    "lockout_minutes": 15,
+    "require_https": false
+  },
+  "learning_config": {
+    "enabled": true,
+    "learning_rate": 0.01,
+    "history_window_hours": 24,
+    "prediction_horizon_minutes": 30
+  },
+  "device_config": {
+    "mqtt_broker": "localhost",
+    "mqtt_port": 1883,
+    "mqtt_topic_prefix": "campus/climate",
+    "modbus_timeout": 5.0
+  },
+  "test_config": {
+    "test_key": "test_value"
+  }
+}
